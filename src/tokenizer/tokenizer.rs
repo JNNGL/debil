@@ -1,5 +1,5 @@
-use crate::tokenizer::input::SourcePipe;
 use crate::tokenizer::input;
+use crate::tokenizer::input::SourcePipe;
 
 #[derive(Clone, Debug)]
 pub enum PunctuationToken {
@@ -98,7 +98,6 @@ pub enum TokenizationError {
 }
 
 pub trait TokenSink {
-
     fn on_token(&mut self, token: Token);
 
     fn on_error(&mut self, error: TokenizationError);
@@ -109,19 +108,99 @@ fn is_identifier_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '$'
 }
 
-#[derive(Default)]
-struct NumberScanState {
-    active: bool,
-    decimal: bool,
-    can_be_hex: bool,
-    exponential: bool,
-    expect_exponent: bool,
+fn scan_digits(
+    input: &mut input::LookaheadSourcePipe<'_>,
+    number: &mut String,
+    hexadecimal: bool,
+) -> Result<usize, input::Error> {
+    let mut count = 0;
+    while let Ok(c) = input.peek(0) {
+        let is_digit = if hexadecimal {
+            c.is_ascii_hexdigit()
+        } else {
+            c.is_ascii_digit()
+        };
+        if !is_digit {
+            break;
+        }
+        number.push(input.get()?);
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn scan_number(
+    first: char,
+    input: &mut input::LookaheadSourcePipe<'_>,
+    sink: &mut dyn TokenSink,
+) -> Result<(), input::Error> {
+    let mut number = if first == '.' {
+        String::from("0.")
+    } else {
+        first.to_string()
+    };
+    let hexadecimal = first == '0' && matches!(input.peek(0), Ok('x' | 'X'));
+    let mut decimal = first == '.';
+    let mut exponent = false;
+    let mut suffix = false;
+    let mut invalid = false;
+
+    if hexadecimal {
+        number.push(input.get()?);
+        if scan_digits(input, &mut number, true)? == 0 {
+            sink.on_error(TokenizationError::InvalidNumberFormat);
+            invalid = true;
+        }
+    } else {
+        scan_digits(input, &mut number, false)?;
+
+        if !decimal && matches!(input.peek(0), Ok('.')) {
+            number.push(input.get()?);
+            decimal = true;
+            scan_digits(input, &mut number, false)?;
+        }
+
+        if matches!(input.peek(0), Ok('e' | 'E')) {
+            exponent = true;
+            number.push(input.get()?);
+            if matches!(input.peek(0), Ok('+' | '-')) {
+                number.push(input.get()?);
+            }
+            if scan_digits(input, &mut number, false)? == 0 {
+                sink.on_error(TokenizationError::MissingNumberExponent);
+                invalid = true;
+            }
+        }
+
+        if !invalid && matches!(input.peek(0), Ok('f' | 'F' | 'd' | 'D')) {
+            number.push(input.get()?);
+            suffix = true;
+        }
+    }
+
+    if !invalid {
+        match input.peek(0) {
+            Ok('.') if decimal || exponent || suffix => {
+                sink.on_error(TokenizationError::UnexpectedDecimalPoint);
+            }
+            Ok('.') if hexadecimal && matches!(input.peek(1), Ok('0'..='9')) => {
+                sink.on_error(TokenizationError::UnexpectedDecimalPoint);
+            }
+            Ok('x' | 'X') => sink.on_error(TokenizationError::UnexpectedHexadecimal),
+            Ok(c) if is_identifier_char(c) || c.is_alphabetic() => {
+                sink.on_error(TokenizationError::InvalidNumberFormat);
+            }
+            _ => {}
+        }
+    }
+
+    sink.on_token(Token::Literal(LiteralToken::Number(number)));
+    Ok(())
 }
 
 static PUNCTUATION_TOKEN_MAP: [(&str, PunctuationToken); 40] = [
     ("<<=", PunctuationToken::BitShiftLeftAssign),
     (">>=", PunctuationToken::BitShiftRightAssign),
-
     ("<<", PunctuationToken::BitShiftLeft),
     (">>", PunctuationToken::BitShiftRight),
     ("!=", PunctuationToken::NotEquals),
@@ -140,7 +219,6 @@ static PUNCTUATION_TOKEN_MAP: [(&str, PunctuationToken); 40] = [
     ("|=", PunctuationToken::LogicalOrAssign),
     ("&=", PunctuationToken::LogicalAndAssign),
     ("=>", PunctuationToken::Lambda),
-
     ("<", PunctuationToken::Less),
     (">", PunctuationToken::Greater),
     ("+", PunctuationToken::Plus),
@@ -176,8 +254,6 @@ pub fn tokenize(input: &mut dyn SourcePipe, sink: &mut dyn TokenSink) {
     let mut quote = false;
     let mut quote_char = char::default();
     let mut escaped = false;
-
-    let mut number = NumberScanState::default();
 
     let mut identifier = false;
 
@@ -217,59 +293,6 @@ pub fn tokenize(input: &mut dyn SourcePipe, sink: &mut dyn TokenSink) {
                     continue;
                 }
 
-                if number.active {
-                    let mut valid_char = false;
-
-                    if c == 'x' {
-                        if !number.can_be_hex {
-                            sink.on_error(TokenizationError::UnexpectedHexadecimal);
-                        } else {
-                            valid_char = true;
-                        }
-                    }
-
-                    if c == '.' {
-                        if number.decimal {
-                            sink.on_error(TokenizationError::UnexpectedDecimalPoint);
-                        } else {
-                            valid_char = true;
-                        }
-                    }
-
-                    if (c == '+' || c == '-') && number.expect_exponent {
-                        valid_char = true;
-                    }
-
-                    number.expect_exponent = false;
-
-                    if c == 'e' {
-                        if !number.exponential {
-                            number.exponential = true;
-                            number.decimal = true;
-                            number.expect_exponent = true;
-                            valid_char = true;
-                        }
-                    }
-
-                    if !valid_char && c.is_alphabetic() {
-                        sink.on_error(TokenizationError::InvalidNumberFormat);
-                    }
-
-                    number.can_be_hex = false;
-
-                    if valid_char || c.is_ascii_digit() {
-                        word.as_mut().unwrap().push(c);
-                        continue;
-                    } else {
-                        if number.expect_exponent {
-                            sink.on_error(TokenizationError::MissingNumberExponent);
-                            word.as_mut().unwrap().push('0');
-                        }
-                        sink.on_token(Token::Literal(LiteralToken::Number(word.take().unwrap())));
-                        number.active = false;
-                    }
-                }
-
                 if identifier {
                     if is_identifier_char(c) {
                         word.as_mut().unwrap().push(c);
@@ -289,40 +312,34 @@ pub fn tokenize(input: &mut dyn SourcePipe, sink: &mut dyn TokenSink) {
                         quote_char = c;
                         quote = true;
                         continue;
-                    },
+                    }
                     'a'..='z' | 'A'..='Z' | '_' | '$' => {
                         word = Some(c.to_string());
                         identifier = true;
-                    },
+                    }
                     '0'..='9' => {
-                        word = Some(c.to_string());
-                        number = NumberScanState {
-                            active: true,
-                            can_be_hex: c == '0',
-                            ..NumberScanState::default()
-                        };
-                    },
-                    '.' => {
-                        match input.peek(0) {
-                            Ok(c) => {
-                                if c.is_ascii_digit() {
-                                    word = Some(String::from("0."));
-                                    number = NumberScanState {
-                                        active: true,
-                                        decimal: true,
-                                        ..NumberScanState::default()
-                                    };
-                                } else {
-                                    sink.on_token(Token::Punctuation(PunctuationToken::Dot))
+                        if let Err(e) = scan_number(c, &mut input, sink) {
+                            sink.on_error(TokenizationError::InputError(e));
+                            return;
+                        }
+                    }
+                    '.' => match input.peek(0) {
+                        Ok(c) => {
+                            if c.is_ascii_digit() {
+                                if let Err(e) = scan_number('.', &mut input, sink) {
+                                    sink.on_error(TokenizationError::InputError(e));
+                                    return;
                                 }
-                            },
-                            _ => {
-                                sink.on_token(Token::Punctuation(PunctuationToken::Dot));
-                            },
+                            } else {
+                                sink.on_token(Token::Punctuation(PunctuationToken::Dot))
+                            }
+                        }
+                        _ => {
+                            sink.on_token(Token::Punctuation(PunctuationToken::Dot));
                         }
                     },
 
-                    ' ' | '\n' => {},
+                    ' ' | '\n' => {}
 
                     _ => {
                         for value in PUNCTUATION_TOKEN_MAP.iter() {
@@ -337,10 +354,18 @@ pub fn tokenize(input: &mut dyn SourcePipe, sink: &mut dyn TokenSink) {
                         }
                     }
                 }
-            },
+            }
             Err(e) => match e {
-                input::Error::EOF => break,
-                _ => sink.on_error(TokenizationError::InputError(e)),
+                input::Error::EOF => {
+                    if identifier {
+                        sink.on_token(Token::Identifier(word.take().unwrap()));
+                    }
+                    break;
+                }
+                _ => {
+                    sink.on_error(TokenizationError::InputError(e));
+                    return;
+                }
             },
         }
     }
