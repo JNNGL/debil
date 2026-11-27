@@ -89,6 +89,7 @@ pub enum Token {
 pub enum TokenizationError {
     InputError(input::Error),
     UnterminatedStringLiteral,
+    UnterminatedBlockComment,
     InvalidNumberFormat,
     UnexpectedDecimalPoint,
     UnexpectedHexadecimal,
@@ -106,6 +107,30 @@ pub trait TokenSink {
 #[inline]
 fn is_identifier_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '$'
+}
+
+fn skip_line_comment(input: &mut input::LookaheadSourcePipe<'_>) -> Result<(), input::Error> {
+    input.get()?;
+    loop {
+        match input.get() {
+            Ok('\n' | '\r') | Err(input::Error::EOF) => return Ok(()),
+            Ok(_) => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn skip_block_comment(input: &mut input::LookaheadSourcePipe<'_>) -> Result<bool, input::Error> {
+    input.get()?;
+    let mut previous_asterisk = false;
+    loop {
+        match input.get() {
+            Ok('/') if previous_asterisk => return Ok(true),
+            Ok(c) => previous_asterisk = c == '*',
+            Err(input::Error::EOF) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn scan_digits(
@@ -307,6 +332,25 @@ pub fn tokenize(input: &mut dyn SourcePipe, sink: &mut dyn TokenSink) {
                 }
 
                 match c {
+                    '/' if matches!(input.peek(0), Ok('/')) => {
+                        if let Err(error) = skip_line_comment(&mut input) {
+                            sink.on_error(TokenizationError::InputError(error));
+                            return;
+                        }
+                    }
+                    '/' if matches!(input.peek(0), Ok('*')) => {
+                        match skip_block_comment(&mut input) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                sink.on_error(TokenizationError::UnterminatedBlockComment);
+                                return;
+                            }
+                            Err(error) => {
+                                sink.on_error(TokenizationError::InputError(error));
+                                return;
+                            }
+                        }
+                    }
                     '\'' | '"' => {
                         word = Some(String::new());
                         quote_char = c;
