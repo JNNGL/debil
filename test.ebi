@@ -1,0 +1,18 @@
+use io;
+
+generic<T> class TestClass {
+    model {
+        [property] field: int;
+        pub publicData: string;
+    }
+
+    pub void test() {
+        io.print(field);
+    }
+}
+
+pub void main() {
+    // comment
+    let t = new TestClass<T>();
+    t.test();
+}

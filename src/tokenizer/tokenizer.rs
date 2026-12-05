@@ -1,7 +1,7 @@
 use crate::tokenizer::input;
 use crate::tokenizer::input::SourcePipe;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PunctuationToken {
     Less,
     Greater,
@@ -51,12 +51,15 @@ pub enum PunctuationToken {
     Lambda,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeywordToken {
+    Use,
+    Generic,
     Interface,
     Class,
     Model,
     Public,
+    Let,
     Void,
     Byte,
     Char,
@@ -68,16 +71,17 @@ pub enum KeywordToken {
     Ulong,
     Float,
     Double,
+    String,
     New,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LiteralToken {
     Number(String),
     String(String),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Token {
     Punctuation(PunctuationToken),
     Keyword(KeywordToken),
@@ -107,6 +111,33 @@ pub trait TokenSink {
 #[inline]
 fn is_identifier_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '$'
+}
+
+fn classify_identifier(word: String) -> Token {
+    let keyword = match word.as_str() {
+        "use" => KeywordToken::Use,
+        "generic" => KeywordToken::Generic,
+        "interface" => KeywordToken::Interface,
+        "class" => KeywordToken::Class,
+        "model" => KeywordToken::Model,
+        "pub" | "public" => KeywordToken::Public,
+        "let" => KeywordToken::Let,
+        "void" => KeywordToken::Void,
+        "byte" => KeywordToken::Byte,
+        "char" => KeywordToken::Char,
+        "short" => KeywordToken::Short,
+        "ushort" => KeywordToken::Ushort,
+        "int" => KeywordToken::Int,
+        "uint" => KeywordToken::Uint,
+        "long" => KeywordToken::Long,
+        "ulong" => KeywordToken::Ulong,
+        "float" => KeywordToken::Float,
+        "double" => KeywordToken::Double,
+        "string" => KeywordToken::String,
+        "new" => KeywordToken::New,
+        _ => return Token::Identifier(word),
+    };
+    Token::Keyword(keyword)
 }
 
 fn skip_line_comment(input: &mut input::LookaheadSourcePipe<'_>) -> Result<(), input::Error> {
@@ -226,6 +257,8 @@ fn scan_number(
 static PUNCTUATION_TOKEN_MAP: [(&str, PunctuationToken); 40] = [
     ("<<=", PunctuationToken::BitShiftLeftAssign),
     (">>=", PunctuationToken::BitShiftRightAssign),
+    ("||=", PunctuationToken::LogicalOrAssign),
+    ("&&=", PunctuationToken::LogicalAndAssign),
     ("<<", PunctuationToken::BitShiftLeft),
     (">>", PunctuationToken::BitShiftRight),
     ("!=", PunctuationToken::NotEquals),
@@ -241,8 +274,6 @@ static PUNCTUATION_TOKEN_MAP: [(&str, PunctuationToken); 40] = [
     ("|=", PunctuationToken::BitOrAssign),
     ("&=", PunctuationToken::BitAndAssign),
     ("^=", PunctuationToken::BitXorAssign),
-    ("|=", PunctuationToken::LogicalOrAssign),
-    ("&=", PunctuationToken::LogicalAndAssign),
     ("=>", PunctuationToken::Lambda),
     ("<", PunctuationToken::Less),
     (">", PunctuationToken::Greater),
@@ -293,6 +324,7 @@ pub fn tokenize(input: &mut dyn SourcePipe, sink: &mut dyn TokenSink) {
                         sink.on_error(TokenizationError::UnterminatedStringLiteral);
                         quote = false;
                         escaped = false;
+                        word = None;
                         continue;
                     } else if escaped {
                         let target = word.as_mut().unwrap();
@@ -300,10 +332,10 @@ pub fn tokenize(input: &mut dyn SourcePipe, sink: &mut dyn TokenSink) {
                             '\\' => target.push('\\'),
                             '"' => target.push('"'),
                             '\'' => target.push('\''),
-                            '\n' => target.push('\n'),
-                            '\r' => target.push('\r'),
-                            '\t' => target.push('\t'),
-                            '\0' => target.push('\0'),
+                            'n' => target.push('\n'),
+                            'r' => target.push('\r'),
+                            't' => target.push('\t'),
+                            '0' => target.push('\0'),
                             _ => sink.on_error(TokenizationError::InvalidEscapeSequence),
                         }
                         escaped = false;
@@ -327,8 +359,8 @@ pub fn tokenize(input: &mut dyn SourcePipe, sink: &mut dyn TokenSink) {
                     }
                 }
 
-                if word.is_some() {
-                    sink.on_token(Token::Identifier(word.take().unwrap()));
+                if let Some(word) = word.take() {
+                    sink.on_token(classify_identifier(word));
                 }
 
                 match c {
@@ -383,26 +415,43 @@ pub fn tokenize(input: &mut dyn SourcePipe, sink: &mut dyn TokenSink) {
                         }
                     },
 
-                    ' ' | '\n' => {}
+                    c if c.is_whitespace() => {}
 
                     _ => {
+                        let mut found = false;
                         for value in PUNCTUATION_TOKEN_MAP.iter() {
-                            if c != value.0.chars().nth(0).unwrap() {
+                            let mut chars = value.0.chars();
+                            if chars.next() != Some(c)
+                                || !chars.enumerate().all(|(index, expected)| {
+                                    matches!(input.peek(index), Ok(actual) if actual == expected)
+                                })
+                            {
                                 continue;
                             }
 
-                            if value.0.len() == 1 {
-                                sink.on_token(Token::Punctuation(value.1.clone()));
-                                continue;
+                            if let Err(error) = input.skip(value.0.len() - 1) {
+                                sink.on_error(TokenizationError::InputError(error));
+                                return;
                             }
+                            sink.on_token(Token::Punctuation(value.1));
+                            found = true;
+                            break;
+                        }
+                        if !found {
+                            sink.on_error(TokenizationError::InvalidSymbol);
                         }
                     }
                 }
             }
             Err(e) => match e {
                 input::Error::EOF => {
-                    if identifier {
-                        sink.on_token(Token::Identifier(word.take().unwrap()));
+                    if quote {
+                        if escaped {
+                            sink.on_error(TokenizationError::InvalidEscapeSequence);
+                        }
+                        sink.on_error(TokenizationError::UnterminatedStringLiteral);
+                    } else if identifier {
+                        sink.on_token(classify_identifier(word.take().unwrap()));
                     }
                     break;
                 }

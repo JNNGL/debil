@@ -1,10 +1,7 @@
-use crate::tokenizer::tokenizer::{tokenize, Token, TokenSink, TokenizationError};
+use debil::parser::parse_str;
+use debil::tokenizer::tokenizer::{Token, TokenSink, TokenizationError, tokenize};
 
-pub mod tokenizer;
-pub mod source;
-
-struct PrintTokenPipe {
-}
+struct PrintTokenPipe {}
 
 impl TokenSink for PrintTokenPipe {
     fn on_token(&mut self, token: Token) {
@@ -17,10 +14,5 @@ impl TokenSink for PrintTokenPipe {
 }
 
 fn main() {
-    let mut pipe = source::file::FileSourcePipe::new(std::path::Path::new("test.ebi")).unwrap();
-    let mut pipe = tokenizer::input::LookaheadSourcePipe::of(&mut pipe).unwrap();
-
-    let mut sink = PrintTokenPipe{};
-
-    tokenize(&mut pipe, &mut sink);
+    println!("{:?}", parse_str("fsf("));
 }
